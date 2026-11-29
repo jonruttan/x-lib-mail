@@ -281,7 +281,7 @@
 (def-class Maildir ()
   (doc "A Maildir++ mail store: folders named by lists of names, each message one file, its flags in its name. A message is an entry (KEY NEW? FLAGS INFO)."
     (example "(Maildir flags (list \"k\" #f (list (lit seen) (lit replied))))" "('replied 'seen)")
-    (see folders messages entries info read flag! deliver move! delete! create! uids!))
+    (see folders messages entries info read flag! deliver move! delete! create! delete-folder! rename! uids!))
   (static
     (method folders (self (param root STRING "The Maildir's root directory"))
       (doc "Every folder in the store: (\"INBOX\") first when the root is a Maildir, then each dot folder with a cur/ directory, in the order of their directory names."
@@ -401,6 +401,51 @@
       (File rename (Str8 append dir "/" (first at) "/" (rest at))
                    (Str8 append (%folder-dir root to) "/" (first at) "/" (rest at)))
       (List append (%entry (rest at) (str=? (first at) "new")) (rest (rest (rest entry)))))
+
+    (method delete-folder! (self (param root STRING "The Maildir's root directory") (param folder LIST "A folder"))
+      (doc "Remove the folder and every file in it, its messages and its UID file. Its inferiors, the folders whose names it begins, stay. INBOX, or a folder not there, raises a label 'value Err."
+        (returns LIST "The folder")
+        (sample "(Maildir delete-folder! \"/home/me/Maildir\" (list \"Old\"))" "(\"Old\")"))
+      (when (%inbox? folder) (%fail "INBOX is the store's root" folder))
+      (def dir (%folder-dir root folder))
+      (unless (%maildir? dir) (%fail "no folder by that name" folder))
+      (def clear
+        (fn (_ d)
+          (when (eq? (File type d) (lit dir))
+            (List for-each
+              (fn (_ name)
+                (unless (if (str=? name ".") #t (str=? name ".."))
+                  (let ((p (Str8 append d "/" name)))
+                    (unless (eq? (File type p) (lit dir)) (File unlink p)))))
+              (File list-dir d))
+            (File rmdir d))))
+      (List for-each clear (list (Str8 append dir "/cur") (Str8 append dir "/new") (Str8 append dir "/tmp")))
+      (clear dir)
+      folder)
+
+    (method rename! (self (param root STRING "The Maildir's root directory") (param from LIST "A folder")
+                          (param to LIST "Its new name"))
+      (doc "Rename the folder and its inferiors with it: (\"Lists\") to (\"Old\") takes (\"Lists\" \"x-lang\") to (\"Old\" \"x-lang\"). Renaming INBOX moves its messages into a new folder and leaves INBOX empty, with its inferiors where they were. A from not there, a to already there, or INBOX as to raises a label 'value Err."
+        (returns LIST "The new folder")
+        (sample "(Maildir rename! \"/home/me/Maildir\" (list \"Lists\") (list \"Old\"))" "(\"Old\")"))
+      (when (%inbox? to) (%fail "INBOX cannot be renamed onto" to))
+      (def dir (%folder-dir root from))
+      (def dest (%folder-dir root to))
+      (unless (%maildir? dir) (%fail "no folder by that name" from))
+      (when (File exists? dest) (%fail "a folder by that name is there" to))
+      (if (%inbox? from)
+        (do (self create! root to)
+            (List for-each (fn (_ e) (self move! root from e to)) (self entries root from)))
+        (let ((pre (str-byte-sub dir (int+ (str-byte-len root) 1) (int- (str-byte-len dir) (int+ (str-byte-len root) 1))))
+              (new-pre (str-byte-sub dest (int+ (str-byte-len root) 1) (int- (str-byte-len dest) (int+ (str-byte-len root) 1)))))
+          (def inferiors (List filter (fn (_ name) (Str8 starts? (Str8 append pre ".") name)) (File list-dir root)))
+          (File rename dir dest)
+          (List for-each
+            (fn (_ name)
+              (File rename (Str8 append root "/" name)
+                           (Str8 append root "/" new-pre (str-byte-sub name (str-byte-len pre) (int- (str-byte-len name) (str-byte-len pre))))))
+            inferiors)))
+      to)
 
     (method create! (self (param root STRING "The Maildir's root directory") (param folder LIST "A folder"))
       (doc "Make the folder if it is not there: its directory with cur/, new/ and tmp/, mode 0700, and for a dot folder the maildirfolder file Maildir++ marks one with. What is there already is left as it is."

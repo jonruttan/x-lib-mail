@@ -19,9 +19,9 @@ uses.
 |---|---|---|
 | `mail/message` | `Message` | an Internet message (RFC 5322): its fields and body, encoded words (RFC 2047) and address lists |
 | `mail/mime` | `Mime` | MIME bodies (RFC 2045, 2046): Content-Type parameters, base64 and quoted-printable, multipart split and built |
-| `mail/maildir` | `Maildir` | a Maildir++ store: folders, messages and their flags, delivery and moves |
+| `mail/maildir` | `Maildir` | a Maildir++ store: folders, messages and their flags, delivery and moves, folders deleted and renamed |
 | `mail/smtp` | `Smtp` | SMTP (RFC 5321) client and server, with STARTTLS (RFC 3207) and AUTH PLAIN and LOGIN (RFC 4954) |
-| `mail/imap` | `Imap` | an IMAP client (RFC 9051 IMAP4rev2, RFC 3501 IMAP4rev1) with the calls of `mail/maildir`, and an IMAP4rev1 server over Maildir stores |
+| `mail/imap` | `Imap` | an IMAP client (RFC 9051 IMAP4rev2, RFC 3501 IMAP4rev1) with the calls of `mail/maildir`, and an IMAP4rev1 and IMAP4rev2 server over Maildir stores |
 | `mail/wire` | `Wire` | the connection SMTP and IMAP talk over: a socket, TLS on a socket, or a script for tests |
 | `mail/utf7` | `Utf7` | IMAP's modified UTF-7 (RFC 3501 5.1.3), the form of a mailbox name |
 
@@ -88,12 +88,19 @@ never `NEW?`.
 (Imap logout c)
 ```
 
-The IMAP server serves Maildir stores, IMAP4rev1 with LITERAL+, SASL-IR,
-UIDPLUS, MOVE, UNSELECT and NAMESPACE, one session a call, as the SMTP server
-does. Its functions say whether a password is right and where a user's
-Maildir root is. Each folder keeps its UIDs in a file `x-lib-mail-uids`, which
-`Maildir uids!` reads and writes. Of the flags it keeps the six, and
-`\Recent` is a message SELECT found in `new/` and moved to `cur/`.
+The IMAP server serves Maildir stores, one session a call, as the SMTP server
+does: IMAP4rev1, and IMAP4rev2 (RFC 9051) once a client sends
+`ENABLE IMAP4rev2`, with LITERAL+, SASL-IR, UIDPLUS, MOVE, UNSELECT,
+NAMESPACE, IDLE, ESEARCH, SEARCHRES, LIST-EXTENDED, LIST-STATUS, SPECIAL-USE,
+CHILDREN, BINARY and STATUS=SIZE. Its functions say whether a password is
+right and where a user's Maildir root is. Each folder keeps its UIDs in a file
+`x-lib-mail-uids`, which `Maildir uids!` reads and writes. Of the flags it
+keeps the six, and under IMAP4rev1 `\Recent` is a message SELECT found in
+`new/` and moved to `cur/`. Folder names go as UTF-8 under IMAP4rev2 and as
+modified UTF-7 under IMAP4rev1. `(idle-check . MS)` is how often IDLE looks at
+the folder; without it, changes are told at the next command.
+`(special-use . ((FOLDER . ATTR) …))` names the special-use folders, `\Sent`
+and the rest.
 
 ```x
 (import mail/imap)

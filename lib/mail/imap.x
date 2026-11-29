@@ -280,7 +280,8 @@
     (obj-ref c 7)))
 
 ; A folder's mailbox name on the wire: INBOX in any case is INBOX, every other
-; name modified UTF-7, the names joined by the server's delimiter.
+; name UTF-8 under IMAP4rev2 and modified UTF-7 under IMAP4rev1 (RFC 9051
+; 5.1), the names joined by the server's delimiter.
 (def %mailbox
   (fn (_ c folder)
     (unless (if (pair? folder) (List all? (fn (_ s) (if (str? s) (int< 0 (str-byte-len s)) #f)) folder) #f)
@@ -288,19 +289,18 @@
     (if (if (null? (rest folder)) (Str8 ci=? (first folder) "INBOX") #f)
       "INBOX"
       (do (def d (%delimiter c))
-          (def parts (List map (fn (_ p) (Utf7 encode p)) folder))
+          (def parts (if (obj-ref c 4) folder (List map (fn (_ p) (Utf7 encode p)) folder)))
           (when (if (null? d) (not (null? (rest folder))) #f)
             (%fail "the server has no hierarchy: a folder is one name" folder))
           (unless (null? d)
             (when (List any? (fn (_ p) (not (null? (Str8 index-of d p)))) parts)
               (%fail (Str8 append "a name with the server's delimiter in it: " d) folder)))
           (if (null? d) (first parts) (Str8 join d parts))))))
-
 (def %folder-of
-  (fn (_ name d)
+  (fn (_ name d rev2?)
     (if (Str8 ci=? name "INBOX")
       (list "INBOX")
-      (List map (fn (_ p) (Utf7 decode p)) (if (null? d) (list name) (%split name (%byte d 0)))))))
+      (List map (fn (_ p) (if rev2? p (Utf7 decode p))) (if (null? d) (list name) (%split name (%byte d 0)))))))
 
 (def %select!
   (fn (_ c box)
@@ -481,12 +481,14 @@
 ; auth, selected or done, 4 the user, 5 the Maildir root, 6 the selected
 ; folder, 7 #t when it is read-only, 8 its messages, each (UID ENTRY) in
 ; sequence order, 9 its UIDVALIDITY, 10 its next UID, 11 the KEYs shown
-; \Recent, 12 the sizes known, (KEY . N).  A message's text goes out with
-; CRLF line ends, and every size and offset counts that text.
+; \Recent, 12 the sizes known, (KEY . N), 13 #t once the client has sent
+; ENABLE IMAP4rev2, 14 the UIDs SEARCH RETURN (SAVE) kept, the set "$", 15 the
+; tag of the command being run.  A message's text goes out with CRLF line
+; ends, and every size and offset counts that text.
 
 (def %s-state
   (fn (_ w opts)
-    (def st (Vector make 12 0))
+    (def st (Vector make 15 0))
     (obj-set! st 1 w)
     (obj-set! st 2 opts)
     (obj-set! st 3 (lit start))
@@ -499,6 +501,9 @@
     (obj-set! st 10 1)
     (obj-set! st 11 ())
     (obj-set! st 12 ())
+    (obj-set! st 13 #f)
+    (obj-set! st 14 ())
+    (obj-set! st 15 "")
     st))
 
 ; A tagged NO or BAD, raised from a command and written by the loop.
@@ -528,6 +533,13 @@
     (if (int= n 0) #f
       (let go ((i 0)) (match ((int= i n) #t) ((if (int< 47 (%byte s i)) (int< (%byte s i) 58) #f) (go (int+ i 1))) (#t #f))))))
 
+; #t when s starts as a sequence set does: a digit or "*".
+(def %s-set-start?
+  (fn (_ s)
+    (if (if (str? s) (int< 0 (str-byte-len s)) #f)
+      (let ((b (%byte s 0))) (if (int= b 42) #t (if (int< 47 b) (int< b 58) #f)))
+      #f)))
+
 (def %s-int (fn (_ s) (if (%s-digits? s) (%number s) (%s-bad "a number was expected"))))
 
 ; --- the session's capabilities
@@ -541,11 +553,15 @@
 (def %s-tls-offered?
   (fn (_ st) (if (null? (%opt (lit pem) (obj-ref st 2))) #f (not (Wire tls? (obj-ref st 1))))))
 
+(def %s-rev2? (fn (_ st) (obj-ref st 13)))
+
 (def %s-caps
   (fn (_ st)
     (def pre (eq? (obj-ref st 3) (lit start)))
     (Str8 join " "
-      (List append (list "IMAP4rev1" "LITERAL+" "SASL-IR" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE")
+      (List append (list "IMAP4rev1" "IMAP4rev2" "LITERAL+" "SASL-IR" "ENABLE" "IDLE" "UIDPLUS" "MOVE" "UNSELECT"
+                         "NAMESPACE" "CHILDREN" "ESEARCH" "SEARCHRES" "LIST-EXTENDED" "LIST-STATUS"
+                         "SPECIAL-USE" "BINARY" "STATUS=SIZE")
                    (if (if pre (%s-tls-offered? st) #f) (list "STARTTLS") ())
                    (if pre (if (%s-login-ok? st) (list "AUTH=PLAIN") (list "LOGINDISABLED")) ())))))
 
@@ -554,29 +570,29 @@
 ; A mailbox name from the wire as a folder: INBOX in any case, else names
 ; split at "/" and out of modified UTF-7.
 (def %s-folder
-  (fn (_ name)
+  (fn (_ st name)
     (unless (if (str? name) (int< 0 (str-byte-len name)) #f) (%s-no "[NONEXISTENT] No folder by that name"))
     (if (Str8 ci=? name "INBOX")
       (list "INBOX")
       (let ((parts (%split name 47)))
         (when (List any? (fn (_ p) (int= (str-byte-len p) 0)) parts) (%s-no "[CANNOT] A folder name with an empty part"))
-        (List map (fn (_ p) (Utf7 decode p)) parts)))))
+        (List map (fn (_ p) (if (%s-rev2? st) p (Utf7 decode p))) parts)))))
 
 ; A folder's name on the wire, a "/" inside a name written in modified UTF-7.
 (def %s-name
-  (fn (_ folder)
+  (fn (_ st folder)
     (if (if (null? (rest folder)) (Str8 ci=? (first folder) "INBOX") #f)
       "INBOX"
-      (Str8 join "/" (List map (fn (_ p) (Utf7 encode-with p "/")) folder)))))
+      (Str8 join "/" (List map (fn (_ p) (if (%s-rev2? st) p (Utf7 encode-with p "/"))) folder)))))
 
 (def %s-exists?
   (fn (_ st folder)
-    (def name (%s-name folder))
-    (List any? (fn (_ f) (str=? (%s-name f) name)) (Maildir folders (obj-ref st 5)))))
+    (def name (%s-name st folder))
+    (List any? (fn (_ f) (str=? (%s-name st f) name)) (Maildir folders (obj-ref st 5)))))
 
 (def %s-need-folder
   (fn (_ st name)
-    (def folder (%s-folder name))
+    (def folder (%s-folder st name))
     (unless (%s-exists? st folder) (%s-no "[TRYCREATE] No folder by that name"))
     folder))
 
@@ -599,7 +615,7 @@
 ; folder itself listed not selectable, INBOX first, then in byte order.
 (def %s-listing
   (fn (_ st)
-    (def names (List map %s-name (Maildir folders (obj-ref st 5))))
+    (def names (List map (fn (_ f) (%s-name st f)) (Maildir folders (obj-ref st 5))))
     (def parents
       (List fold
         (fn (_ acc n)
@@ -637,7 +653,7 @@
     (obj-set! st 10 (%nth r 1))
     (obj-set! st 8 (%nth r 2))))
 
-(def %s-recent? (fn (_ st rec) (List any? (fn (_ k) (str=? k (first (%nth rec 1)))) (obj-ref st 11))))
+(def %s-recent? (fn (_ st rec) (if (%s-rev2? st) #f (List any? (fn (_ k) (str=? k (first (%nth rec 1)))) (obj-ref st 11)))))
 
 (def %s-has-flag? (fn (_ rec flag) (List any? (fn (_ f) (eq? f flag)) (%nth (%nth rec 1) 2))))
 
@@ -651,7 +667,7 @@
     (obj-set! st 8 (List map (fn (_ r) (if (int= (first r) uid) (list uid entry) r)) (obj-ref st 8)))))
 
 ; What changed in the folder since the session last looked: EXPUNGE for a
-; message gone, highest first, EXISTS for a new count, FETCH FLAGS for flags
+; message gone, highest first, EXISTS for a new count, FETCH UID FLAGS for flags
 ; changed by another program.
 (def %s-sync!
   (fn (_ st)
@@ -670,7 +686,7 @@
       (unless (null? l)
         (let ((o (find kept (first (first l)))))
           (when (if (null? o) #f (not (equal? (%nth (%nth o 1) 2) (%nth (%nth (first l) 1) 2))))
-            (%s-untagged st (Str8 str seq " FETCH (FLAGS " (%s-flag-list st (first l)) ")"))))
+            (%s-untagged st (Str8 str seq " FETCH (UID " (first (first l)) " FLAGS " (%s-flag-list st (first l)) ")"))))
         (go (rest l) (int+ seq 1))))))
 
 ; A sequence set as (LO . HI) ranges, "*" standing for top.
@@ -691,18 +707,37 @@
 (def %s-in? (fn (_ n ranges) (List any? (fn (_ r) (if (int< n (first r)) #f (not (int< (rest r) n)))) ranges)))
 
 ; The messages a set names, by UID or by sequence number: ((SEQ . RECORD) ...).
+; "$" names the messages SEARCH RETURN (SAVE) kept, by UID either way
+; (RFC 5182).
 (def %s-pick
   (fn (_ st set uid?)
     (def recs (obj-ref st 8))
+    (def saved? (if (str? set) (str=? set "$") #f))
     (def top (if (null? recs) 0 (if uid? (first (List last recs)) (List length recs))))
-    (def ranges (%s-ranges set top))
+    (def ranges (if saved? () (%s-ranges set top)))
+    (def wanted?
+      (fn (_ rec seq)
+        (if saved?
+          (List any? (fn (_ u) (int= u (first rec))) (obj-ref st 14))
+          (%s-in? (if uid? (first rec) seq) ranges))))
     (let go ((l recs) (seq 1) (acc ()))
       (if (null? l)
         (List reverse acc)
-        (go (rest l) (int+ seq 1) (if (%s-in? (if uid? (first (first l)) seq) ranges) (pair (pair seq (first l)) acc) acc))))))
+        (go (rest l) (int+ seq 1) (if (wanted? (first l) seq) (pair (pair seq (first l)) acc) acc))))))
 
 ; The numbers as a set: "3,5,9".
 (def %s-set (fn (_ ns) (Str8 join "," (List map (fn (_ n) (Str8 str n)) ns))))
+
+; Rising numbers as a set with runs joined: "2,5:9".
+(def %s-compact
+  (fn (_ ns)
+    (def run (fn (_ a b) (if (int= a b) (Str8 str a) (Str8 str a ":" b))))
+    (if (null? ns) ""
+      (let go ((l (rest ns)) (a (first ns)) (b (first ns)) (acc ()))
+        (match
+          ((null? l) (Str8 join "," (List reverse (pair (run a b) acc))))
+          ((int= (first l) (int+ b 1)) (go (rest l) a (first l) acc))
+          (#t (go (rest l) (first l) (first l) (pair (run a b) acc))))))))
 
 ; A value computed once, on first call.
 (def %s-once
@@ -932,7 +967,46 @@
 
 (def %s-sets-seen?
   (fn (_ items)
-    (List any? (fn (_ i) (if (str=? (first i) "BODY") (pair? (%nth i 1)) (if (str=? (first i) "RFC822") #t (str=? (first i) "RFC822.TEXT")))) items)))
+    (List any?
+      (fn (_ i)
+        (match
+          ((List any? (fn (_ n) (str=? (first i) n)) (list "BODY" "BINARY")) (pair? (%nth i 1)))
+          (#t (List any? (fn (_ n) (str=? (first i) n)) (list "RFC822" "RFC822.TEXT")))))
+      items)))
+
+; A BINARY section's data as a region, its transfer encoding undone (RFC 9051
+; 6.4.5), NULs and all: the whole message for an empty section, else a leaf
+; part named by numbers.
+(def %s-binary
+  (fn (_ text m items)
+    (def spec (if (pair? items) (if (str? (first items)) (first items) "") ""))
+    (if (int= (str-byte-len spec) 0)
+      (Bytes of text)
+      (let ((words (%split spec 46)))
+        (unless (List all? %s-digits? words) (%s-bad "a BINARY section is part numbers"))
+        (def p (%s-part m (List map %number words)))
+        (when (null? p) (%s-no "[NONEXISTENT] No such part"))
+        (when (%s-multipart? p) (%s-bad "BINARY takes a part that is not multipart"))
+        (def r (guard (e (if (eq? (Err label e) (lit value)) () (error e))) (Mime decode-region p)))
+        (when (null? r) (%s-no "[UNKNOWN-CTE] The part's transfer encoding is not known"))
+        r))))
+
+; A region's data as an IMAP string, or as literal8 (RFC 3516) when it holds
+; a NUL: a STRING, or a region for the literal8, since a STRING ends at a NUL.
+(def %s-str8
+  (fn (_ r)
+    (def n (Bytes length r))
+    (if (let go ((i 0)) (match ((int= i n) #f) ((int= (Bytes ref r i) 0) #t) (#t (go (int+ i 1)))))
+      (Bytes join (Str8 str "~{" n "}\r\n") r)
+      (%s-str (%text r)))))
+
+; Part of a region, as a partial <START.COUNT> names it.
+(def %s-cut-bytes
+  (fn (_ r p)
+    (if (null? p) r
+      (let ((n (Bytes length r)) (a (first p)))
+        (if (int< n a) (Bytes of "")
+          (Bytes sub r a (if (int< (int- n a) (rest p)) (int- n a) (rest p))))))))
 
 (def %s-cut
   (fn (_ s p)
@@ -940,6 +1014,52 @@
       (let ((n (str-byte-len s)) (a (first p)))
         (if (int< n a) ""
           (str-byte-sub s a (if (int< (int- n a) (rest p)) (int- n a) (rest p))))))))
+
+; One FETCH item's answer: a STRING, or a region when it is a literal8.
+(def %s-fetch-item
+  (fn (_ st rec text msg i)
+    (def name (first i))
+    (def sect (%nth i 1))
+    (def part (fn (_ p) (if (null? p) "" (Str8 str "<" (first p) ">"))))
+    (match
+      ((str=? name "UID") (Str8 str "UID " (first rec)))
+      ((str=? name "FLAGS") (Str8 str "FLAGS " (%s-flag-list st rec)))
+      ((str=? name "INTERNALDATE") (Str8 str "INTERNALDATE " (%s-str (%s-internal-date st rec))))
+      ((str=? name "RFC822.SIZE") (Str8 str "RFC822.SIZE " (%s-size st rec text)))
+      ((str=? name "ENVELOPE") (Str8 str "ENVELOPE " (%s-envelope (msg))))
+      ((str=? name "BODYSTRUCTURE") (Str8 str "BODYSTRUCTURE " (%s-structure (msg) #t)))
+      ((if (str=? name "BODY") (null? sect) #f) (Str8 str "BODY " (%s-structure (msg) #f)))
+      ((if (pair? sect) (if (str=? name "BODY") #t (str=? name "BODY.PEEK")) #f)
+        (let ((p (%nth i 2)))
+          (Str8 str "BODY[" (%s-spec-text (rest sect)) "]" (part p) " "
+                    (%s-str (%s-cut (%s-section (text) (msg) (rest sect)) p)))))
+      ((if (pair? sect) (if (str=? name "BINARY") #t (str=? name "BINARY.PEEK")) #f)
+        (let ((p (%nth i 2)))
+          (def head (Str8 str "BINARY[" (%s-spec-text (rest sect)) "]" (part p) " "))
+          (def data (%s-str8 (%s-cut-bytes (%s-binary (text) (msg) (rest sect)) p)))
+          (if (str? data) (Str8 append head data) (Bytes join head data))))
+      ((if (pair? sect) (str=? name "BINARY.SIZE") #f)
+        (Str8 str "BINARY.SIZE[" (%s-spec-text (rest sect)) "] " (Bytes length (%s-binary (text) (msg) (rest sect)))))
+      ((str=? name "RFC822") (Str8 str "RFC822 " (%s-str (text))))
+      ((str=? name "RFC822.HEADER") (Str8 str "RFC822.HEADER " (%s-str (%s-section (text) (msg) (list "HEADER")))))
+      ((str=? name "RFC822.TEXT") (Str8 str "RFC822.TEXT " (%s-str (%s-section (text) (msg) (list "TEXT")))))
+      (#t (%s-bad (Str8 append "a FETCH item this server does not give: " name))))))
+
+; An untagged line of head and the pieces in parentheses: as text, or as
+; bytes when a piece is a region, since a literal8's NUL ends a STRING.
+(def %s-say-pieces
+  (fn (_ st head pieces)
+    (if (List all? str? pieces)
+      (%s-untagged st (Str8 str head "(" (Str8 join " " pieces) ")"))
+      (let ((out (Bytes writer)))
+        (Bytes put out (Str8 str "* " head "("))
+        (let go ((l pieces))
+          (unless (null? l)
+            (Bytes put out (first l))
+            (unless (null? (rest l)) (Bytes put out " "))
+            (go (rest l))))
+        (Bytes put out ")")
+        (Wire write-line (obj-ref st 1) (Bytes written out))))))
 
 (def %s-fetch-one
   (fn (_ st seq rec items uid?)
@@ -950,27 +1070,8 @@
         (%s-replace! st (first rec) e)
         (set! rec (list (first rec) e))
         (set! items (if (List any? (fn (_ i) (str=? (first i) "FLAGS")) items) items (List append items (list (list "FLAGS" () ())))))))
-    (def piece
-      (fn (_ i)
-        (def name (first i))
-        (match
-          ((str=? name "UID") (Str8 str "UID " (first rec)))
-          ((str=? name "FLAGS") (Str8 str "FLAGS " (%s-flag-list st rec)))
-          ((str=? name "INTERNALDATE") (Str8 str "INTERNALDATE " (%s-str (%s-internal-date st rec))))
-          ((str=? name "RFC822.SIZE") (Str8 str "RFC822.SIZE " (%s-size st rec text)))
-          ((str=? name "ENVELOPE") (Str8 str "ENVELOPE " (%s-envelope (msg))))
-          ((str=? name "BODYSTRUCTURE") (Str8 str "BODYSTRUCTURE " (%s-structure (msg) #t)))
-          ((if (str=? name "BODY") (null? (%nth i 1)) #f) (Str8 str "BODY " (%s-structure (msg) #f)))
-          ((if (pair? (%nth i 1)) (if (str=? name "BODY") #t (str=? name "BODY.PEEK")) #f)
-            (let ((p (%nth i 2)))
-              (Str8 str "BODY[" (%s-spec-text (rest (%nth i 1))) "]" (if (null? p) "" (Str8 str "<" (first p) ">")) " "
-                        (%s-str (%s-cut (%s-section (text) (msg) (rest (%nth i 1))) p)))))
-          ((str=? name "RFC822") (Str8 str "RFC822 " (%s-str (text))))
-          ((str=? name "RFC822.HEADER") (Str8 str "RFC822.HEADER " (%s-str (%s-section (text) (msg) (list "HEADER")))))
-          ((str=? name "RFC822.TEXT") (Str8 str "RFC822.TEXT " (%s-str (%s-section (text) (msg) (list "TEXT")))))
-          (#t (%s-bad (Str8 append "a FETCH item this server does not give: " name))))))
     (def all (if (if uid? (not (List any? (fn (_ i) (str=? (first i) "UID")) items)) #f) (pair (list "UID" () ()) items) items))
-    (%s-untagged st (Str8 str seq " FETCH (" (Str8 join " " (List map piece all)) ")"))))
+    (%s-say-pieces st (Str8 str seq " FETCH ") (List map (fn (_ i) (%s-fetch-item st rec text msg i)) all))))
 
 (def %s-fetch
   (fn (_ st args uid?)
@@ -1033,7 +1134,7 @@
           (%s-untagged st (Str8 str (first p) " EXPUNGE"))
           (obj-set! st 8 (List filter (fn (_ r) (not (int= (first r) (first (rest p))))) (obj-ref st 8))))
         (List reverse picked)))
-    (when (str=? (%s-name to) (%s-name (obj-ref st 6))) (%s-sync! st))
+    (when (str=? (%s-name st to) (%s-name st (obj-ref st 6))) (%s-sync! st))
     (if move? "MOVE completed" (Str8 append code "COPY completed"))))
 
 ; Remove the trashed messages, those of the set only when there is one; say
@@ -1082,8 +1183,8 @@
     (match
       ((if (pair? k) (not (%sect? k)) #f) (pair (%s-keys st k) more))
       ((not (str? k)) (%s-bad "a search key was expected"))
-      ((%s-digits? (first (%split k 44))) (let ((r (%s-ranges k (List length (obj-ref st 8))))) (pair (fn (_ seq rec m) (%s-in? seq r)) more)))
-      ((Str8 starts? "*" k) (let ((r (%s-ranges k (List length (obj-ref st 8))))) (pair (fn (_ seq rec m) (%s-in? seq r)) more)))
+      ((str=? k "$") (pair (fn (_ seq rec m) (List any? (fn (_ u) (int= u (first rec))) (obj-ref st 14))) more))
+      ((%s-set-start? k) (let ((r (%s-ranges k (List length (obj-ref st 8))))) (pair (fn (_ seq rec m) (%s-in? seq r)) more)))
       ((%is? k "ALL") (pair (fn (_ seq rec m) #t) more))
       ((%is? k "ANSWERED") (flag (lit replied) #t))
       ((%is? k "UNANSWERED") (flag (lit replied) #f))
@@ -1134,14 +1235,24 @@
         (if (null? l) (List reverse acc) (let ((r (%s-key st l))) (go (rest r) (pair (first r) acc))))))
     (fn (_ seq rec m) (List all? (fn (_ p) (p seq rec m)) preds))))
 
+; SEARCH [RETURN (OPTIONS)] [CHARSET NAME] KEYS.  With RETURN, or under
+; IMAP4rev2, the answer is ESEARCH (RFC 4731, RFC 9051 6.4.4): MIN, MAX, COUNT
+; and ALL as asked, ALL when none is; SAVE keeps the matches as "$" (RFC 5182),
+; and SAVE alone answers nothing.
 (def %s-search
   (fn (_ st args uid?)
+    (def ret? (%is? (first args) "RETURN"))
+    (def opts (if ret? (let ((o (%nth args 1))) (if (pair? o) (List map (fn (_ x) (if (str? x) (Str8 upcase x) "")) o) ())) ()))
+    (unless (List all? (fn (_ o) (List any? (fn (_ k) (str=? o k)) (list "MIN" "MAX" "ALL" "COUNT" "SAVE"))) opts)
+      (%s-bad "RETURN takes MIN, MAX, ALL, COUNT and SAVE"))
+    (def after (if ret? (rest (rest args)) args))
     (def keys
-      (if (%is? (first args) "CHARSET")
-        (do (unless (if (%is? (%nth args 1) "UTF-8") #t (%is? (%nth args 1) "US-ASCII")) (%s-no "[BADCHARSET (UTF-8 US-ASCII)] That charset is not known"))
-            (rest (rest args)))
-        args))
+      (if (%is? (first after) "CHARSET")
+        (do (unless (if (%is? (%nth after 1) "UTF-8") #t (%is? (%nth after 1) "US-ASCII")) (%s-no "[BADCHARSET (UTF-8 US-ASCII)] That charset is not known"))
+            (rest (rest after)))
+        after))
     (def pred (%s-keys st keys))
+    ; each match as (SEQ . UID)
     (def hits
       (let go ((l (obj-ref st 8)) (seq 1) (acc ()))
         (if (null? l)
@@ -1149,8 +1260,27 @@
           (let ((rec (first l)))
             (def text (%s-once (fn (_) (%s-text st rec))))
             (def msg (%s-once (fn (_) (Message parse (text)))))
-            (go (rest l) (int+ seq 1) (if (pred seq rec (list text msg)) (pair (if uid? (first rec) seq) acc) acc))))))
-    (%s-untagged st (Str8 join " " (pair "SEARCH" (List map (fn (_ n) (Str8 str n)) hits))))))
+            (go (rest l) (int+ seq 1) (if (pred seq rec (list text msg)) (pair (pair seq (first rec)) acc) acc))))))
+    (def ns (List map (fn (_ h) (if uid? (rest h) (first h))) hits))
+    (def has? (fn (_ o) (List any? (fn (_ x) (str=? x o)) opts)))
+    (when (has? "SAVE") (obj-set! st 14 (List map rest hits)))
+    (def shown (List filter (fn (_ o) (not (str=? o "SAVE"))) opts))
+    (match
+      ((if (not ret?) (not (%s-rev2? st)) #f)
+        (%s-untagged st (Str8 join " " (pair "SEARCH" (List map (fn (_ n) (Str8 str n)) ns)))))
+      ((if (has? "SAVE") (null? shown) #f) ())
+      (#t
+        (let ((want (if (null? shown) (list "ALL") shown)))
+          (def item
+            (fn (_ o)
+              (match
+                ((str=? o "COUNT") (Str8 str " COUNT " (List length ns)))
+                ((null? ns) "")
+                ((str=? o "MIN") (Str8 str " MIN " (first ns)))
+                ((str=? o "MAX") (Str8 str " MAX " (List last ns)))
+                (#t (Str8 str " ALL " (%s-compact ns))))))
+          (%s-untagged st (Str8 str "ESEARCH (TAG " (%s-str (obj-ref st 15)) ")" (if uid? " UID" "")
+                                    (Str8 join "" (List map item want)))))))))
 
 ; --- the session's commands
 
@@ -1178,12 +1308,16 @@
     (obj-set! st 5 root)
     (Str8 str "[CAPABILITY " (%s-caps st) "] Logged in")))
 
-(def %s-unselect! (fn (_ st) (do (obj-set! st 3 (lit auth)) (obj-set! st 6 ()) (obj-set! st 8 ()) (obj-set! st 11 ()) (obj-set! st 12 ()))))
+(def %s-unselect!
+  (fn (_ st)
+    (do (obj-set! st 3 (lit auth)) (obj-set! st 6 ()) (obj-set! st 8 ()) (obj-set! st 11 ()) (obj-set! st 12 ()) (obj-set! st 14 ()))))
 
 (def %s-select
   (fn (_ st name read-only?)
+    (def was (eq? (obj-ref st 3) (lit selected)))
     (%s-unselect! st)
-    (def folder (%s-folder name))
+    (when (if was (%s-rev2? st) #f) (%s-untagged st "OK [CLOSED] The folder before is closed"))
+    (def folder (%s-folder st name))
     (unless (%s-exists? st folder) (%s-no "[NONEXISTENT] No folder by that name"))
     (def fresh (List filter (fn (_ e) (%nth e 1)) (Maildir entries (obj-ref st 5) folder)))
     (unless read-only? (List for-each (fn (_ e) (Maildir flag! (obj-ref st 5) folder e (%nth e 2))) fresh))
@@ -1196,35 +1330,107 @@
     (def unseen (let go ((l recs) (seq 1)) (match ((null? l) ()) ((%s-has-flag? (first l) (lit seen)) (go (rest l) (int+ seq 1))) (#t seq))))
     (%s-untagged st "FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)")
     (%s-untagged st (Str8 str (List length recs) " EXISTS"))
-    (%s-untagged st (Str8 str (List length (List filter (fn (_ r) (%s-recent? st r)) recs)) " RECENT"))
-    (unless (null? unseen) (%s-untagged st (Str8 str "OK [UNSEEN " unseen "] First unseen")))
+    (if (%s-rev2? st)
+      (%s-untagged st (Str8 str "LIST () \"/\" " (%s-str (%s-name st folder))))
+      (do (%s-untagged st (Str8 str (List length (List filter (fn (_ r) (%s-recent? st r)) recs)) " RECENT"))
+          (unless (null? unseen) (%s-untagged st (Str8 str "OK [UNSEEN " unseen "] First unseen")))))
     (%s-untagged st (Str8 str "OK [UIDVALIDITY " (obj-ref st 9) "] UIDs valid"))
     (%s-untagged st (Str8 str "OK [UIDNEXT " (obj-ref st 10) "] Predicted next UID"))
     (%s-untagged st (if read-only? "OK [PERMANENTFLAGS ()] Read-only"
                       "OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft $Forwarded)] Flags kept"))
     (if read-only? "[READ-ONLY] EXAMINE completed" "[READ-WRITE] SELECT completed")))
 
-(def %s-list
-  (fn (_ st args lsub?)
-    (when (int< (List length args) 2) (%s-bad "LIST takes a reference and a pattern"))
-    (def ref (if (str? (first args)) (first args) ""))
-    (def pat (if (str? (%nth args 1)) (%nth args 1) ""))
-    (def verb (if lsub? "LSUB" "LIST"))
-    (if (int= (str-byte-len pat) 0)
-      (%s-untagged st (Str8 str verb " (\\Noselect) \"/\" \"\""))
-      (let ((full (Str8 append ref pat)))
-        (List for-each
-          (fn (_ p)
-            (when (if (%s-match? full (first p)) #t (if (str=? (first p) "INBOX") (%s-match? (Str8 upcase full) "INBOX") #f))
-              (%s-untagged st (Str8 str verb " (" (if (rest p) "" "\\Noselect") ") \"/\" " (%s-str (first p))))))
-          (%s-listing st))))))
+; The special-use attribute the opts give a folder's wire name, or nil:
+; (special-use . ((FOLDER . "\\Sent") ...)), FOLDER a list of names.
+(def %s-special
+  (fn (_ st name)
+    (def found (List find (fn (_ p) (str=? (%s-name st (first p)) name)) (%opt (lit special-use) (obj-ref st 2))))
+    (if (null? found) () (rest found))))
 
-(def %s-status
+(def %s-lsub
   (fn (_ st args)
-    (when (int< (List length args) 2) (%s-bad "STATUS takes a folder and items"))
-    (def folder (%s-folder (first args)))
-    (unless (%s-exists? st folder) (%s-no "[NONEXISTENT] No folder by that name"))
-    (def items (if (pair? (%nth args 1)) (%nth args 1) (rest args)))
+    (when (int< (List length args) 2) (%s-bad "LSUB takes a reference and a pattern"))
+    (def full (Str8 append (if (str? (first args)) (first args) "") (if (str? (%nth args 1)) (%nth args 1) "")))
+    (List for-each
+      (fn (_ p)
+        (when (if (%s-match? full (first p)) #t (if (str=? (first p) "INBOX") (%s-match? (Str8 upcase full) "INBOX") #f))
+          (%s-untagged st (Str8 str "LSUB (" (if (rest p) "" "\\Noselect") ") \"/\" " (%s-str (first p))))))
+      (%s-listing st))))
+
+; #t when the string x is one of l.
+(def %s-one-of? (fn (_ x l) (List any? (fn (_ y) (str=? x y)) l)))
+
+; LIST [(SELECTION)] REFERENCE PATTERN|(PATTERNS) [RETURN (OPTIONS)], RFC 5258
+; with RFC 5819's STATUS and RFC 6154's SPECIAL-USE, read as (SELECTION REF
+; PATTERNS RETURN STATUS-ITEMS): the options upper-cased, STATUS-ITEMS the
+; list RETURN (STATUS (...)) names.
+(def %s-list-request
+  (fn (_ args)
+    (def upper (fn (_ l) (List map (fn (_ x) (if (str? x) (Str8 upcase x) "")) l)))
+    (def sel? (if (pair? args) (if (pair? (first args)) #t (null? (first args))) #f))
+    (def sel (if sel? (upper (if (pair? (first args)) (first args) ())) ()))
+    (def more (if sel? (rest args) args))
+    (when (int< (List length more) 2) (%s-bad "LIST takes a reference and a pattern"))
+    (def pats (let ((p (%nth more 1))) (if (str? p) (list p) (List filter str? (if (pair? p) p ())))))
+    (def tail (rest (rest more)))
+    (def ret (if (if (pair? tail) (%is? (first tail) "RETURN") #f) (let ((r (%nth tail 1))) (if (pair? r) r ())) ()))
+    (def status-items
+      (let go ((l ret))
+        (match ((null? l) ()) ((if (%is? (first l) "STATUS") (pair? (rest l)) #f) (let ((s (%nth l 1))) (if (pair? s) s ()))) (#t (go (rest l))))))
+    (when (if (%s-one-of? "RECURSIVEMATCH" sel) (not (if (%s-one-of? "SUBSCRIBED" sel) #t (%s-one-of? "SPECIAL-USE" sel))) #f)
+      (%s-bad "RECURSIVEMATCH needs another selection option"))
+    (list sel (if (str? (first more)) (first more) "") pats (upper (List filter str? ret)) status-items)))
+
+; #t when a folder's wire name matches one of the patterns after ref.
+(def %s-list-matches?
+  (fn (_ ref pats name)
+    (List any?
+      (fn (_ pat)
+        (def full (Str8 append ref pat))
+        (if (%s-match? full name) #t (if (str=? name "INBOX") (%s-match? (Str8 upcase full) "INBOX") #f)))
+      pats)))
+
+; The LIST line, and the STATUS line after it, for one entry (NAME . FOLDER?)
+; of the listing, when the request keeps it.
+(def %s-list-entry
+  (fn (_ st q all p)
+    (def sel (first q))
+    (def name (first p))
+    (def special (%s-special st name))
+    (def subscribed? (if (%s-one-of? "SUBSCRIBED" sel) #t (%s-one-of? "SUBSCRIBED" (%nth q 3))))
+    (def kept?
+      (match
+        ((%s-one-of? "SPECIAL-USE" sel) (not (null? special)))
+        ((%s-one-of? "SUBSCRIBED" sel) (if (rest p) #t (%s-one-of? "RECURSIVEMATCH" sel)))
+        (#t #t)))
+    (def attrs
+      (fn (_)
+        (List append
+          (if (rest p) () (list (if (%s-rev2? st) "\\NonExistent" "\\Noselect")))
+          (list (if (List any? (fn (_ o) (Str8 starts? (Str8 append name "/") (first o))) all) "\\HasChildren" "\\HasNoChildren"))
+          (if (if subscribed? (rest p) #f) (list "\\Subscribed") ())
+          (if (null? special) () (list special)))))
+    (when (if kept? (%s-list-matches? (%nth q 1) (%nth q 2) name) #f)
+      (%s-untagged st (Str8 str "LIST (" (Str8 join " " (attrs)) ") \"/\" " (%s-str name)
+                                (if (if (%s-one-of? "SUBSCRIBED" sel) (not (rest p)) #f) " (\"CHILDINFO\" (\"SUBSCRIBED\"))" "")))
+      (when (if (pair? (%nth q 4)) (rest p) #f)
+        (%s-untagged st (%s-status-text st (%s-folder st name) (%nth q 4)))))))
+
+; LIST: every folder counts as subscribed; CHILDREN and special-use
+; attributes are always given.
+(def %s-list
+  (fn (_ st args)
+    (def q (%s-list-request args))
+    (if (if (null? (first q)) (if (null? (%nth q 3)) (List all? (fn (_ p) (int= (str-byte-len p) 0)) (%nth q 2)) #f) #f)
+      (%s-untagged st "LIST (\\Noselect) \"/\" \"\"")
+      (let ((all (%s-listing st)))
+        (List for-each (fn (_ p) (%s-list-entry st q all p)) all)))))
+
+; One message's RFC822.SIZE in a folder: its text with CRLF line ends.
+(def %s-crlf-size (fn (_ st folder e) (str-byte-len (%crlf (Maildir read (obj-ref st 5) folder e)))))
+
+(def %s-status-text
+  (fn (_ st folder items)
     (def r (%s-records st folder))
     (def recs (%nth r 2))
     (def value
@@ -1235,9 +1441,40 @@
           ((%is? k "UIDNEXT") (%nth r 1))
           ((%is? k "UIDVALIDITY") (first r))
           ((%is? k "UNSEEN") (List length (List filter (fn (_ x) (not (%s-has-flag? x (lit seen)))) recs)))
+          ((%is? k "DELETED") (List length (List filter (fn (_ x) (%s-has-flag? x (lit trashed))) recs)))
+          ((%is? k "SIZE") (List fold (fn (_ n x) (int+ n (%s-crlf-size st folder (%nth x 1)))) 0 recs))
           (#t (%s-bad "a STATUS item this server does not give")))))
-    (%s-untagged st (Str8 str "STATUS " (%s-str (%s-name folder)) " ("
-                              (Str8 join " " (List map (fn (_ k) (Str8 str (Str8 upcase k) " " (value k))) (List filter str? items))) ")"))))
+    (Str8 str "STATUS " (%s-str (%s-name st folder)) " ("
+              (Str8 join " " (List map (fn (_ k) (Str8 str (Str8 upcase k) " " (value k))) (List filter str? items))) ")")))
+
+(def %s-status
+  (fn (_ st args)
+    (when (int< (List length args) 2) (%s-bad "STATUS takes a folder and items"))
+    (def folder (%s-folder st (first args)))
+    (unless (%s-exists? st folder) (%s-no "[NONEXISTENT] No folder by that name"))
+    (%s-untagged st (%s-status-text st folder (if (pair? (%nth args 1)) (%nth args 1) (rest args))))))
+
+(def %s-inbox? (fn (_ folder) (if (null? (rest folder)) (Str8 ci=? (first folder) "INBOX") #f)))
+
+(def %s-delete
+  (fn (_ st args)
+    (def folder (%s-folder st (if (pair? args) (first args) ())))
+    (when (%s-inbox? folder) (%s-no "[CANNOT] INBOX cannot be deleted"))
+    (unless (%s-exists? st folder) (%s-no "[NONEXISTENT] No folder by that name"))
+    (when (if (eq? (obj-ref st 3) (lit selected)) (str=? (%s-name st folder) (%s-name st (obj-ref st 6))) #f) (%s-unselect! st))
+    (Maildir delete-folder! (obj-ref st 5) folder)
+    "DELETE completed"))
+
+(def %s-rename
+  (fn (_ st args)
+    (when (int< (List length args) 2) (%s-bad "RENAME takes a folder and its new name"))
+    (def from (%s-folder st (first args)))
+    (def to (%s-folder st (%nth args 1)))
+    (unless (%s-exists? st from) (%s-no "[NONEXISTENT] No folder by that name"))
+    (when (%s-inbox? to) (%s-no "[CANNOT] Nothing is renamed onto INBOX"))
+    (when (%s-exists? st to) (%s-no "[ALREADYEXISTS] The folder is there"))
+    (Maildir rename! (obj-ref st 5) from to)
+    "RENAME completed"))
 
 (def %s-append
   (fn (_ st args)
@@ -1250,14 +1487,14 @@
     (def e (if given? (Maildir deliver (obj-ref st 5) folder text flags) (Maildir deliver (obj-ref st 5) folder text)))
     (def u (Maildir uids! (obj-ref st 5) folder))
     (def pr (List find (fn (_ x) (str=? (rest x) (first e))) (%nth u 2)))
-    (when (if (eq? (obj-ref st 3) (lit selected)) (str=? (%s-name folder) (%s-name (obj-ref st 6))) #f) (%s-sync! st))
+    (when (if (eq? (obj-ref st 3) (lit selected)) (str=? (%s-name st folder) (%s-name st (obj-ref st 6))) #f) (%s-sync! st))
     (if (null? pr) "APPEND completed" (Str8 str "[APPENDUID " (first u) " " (first pr) "] APPEND completed"))))
 
 (def %s-create
   (fn (_ st args)
     (def name (if (pair? args) (first args) ()))
     (def trimmed (if (if (str? name) (Str8 ends? "/" name) #f) (str-byte-sub name 0 (int- (str-byte-len name) 1)) name))
-    (def folder (%s-folder trimmed))
+    (def folder (%s-folder st trimmed))
     (when (if (null? (rest folder)) (Str8 ci=? (first folder) "INBOX") #f) (%s-no "[ALREADYEXISTS] INBOX is there"))
     (when (%s-exists? st folder) (%s-no "[ALREADYEXISTS] The folder is there"))
     (Maildir create! (obj-ref st 5) folder)
@@ -1279,6 +1516,34 @@
     (%s-log-in! st (first up) (rest up))))
 
 (def %s-in (fn (_ st states) (unless (List any? (fn (_ s) (eq? s (obj-ref st 3))) states) (%s-bad "Not in this state"))))
+
+; ENABLE (RFC 5161): IMAP4rev2 is the one extension it turns on; ENABLED
+; names what this command turned on.
+(def %s-enable
+  (fn (_ st args)
+    (when (eq? (obj-ref st 3) (lit selected)) (%s-bad "ENABLE comes before any folder is selected"))
+    (def on (if (%s-rev2? st) #f (List any? (fn (_ a) (%is? a "IMAP4rev2")) args)))
+    (when on (obj-set! st 13 #t))
+    (%s-untagged st (if on "ENABLED IMAP4rev2" "ENABLED"))
+    "ENABLE completed"))
+
+; IDLE (RFC 2177, RFC 9051 6.3.13) to DONE.  With (idle-check . MS) the
+; selected folder is looked at every MS and its changes told; without it they
+; are told at the next command.  Answers the symbol closed when the client
+; goes away instead of DONE.
+(def %s-idle
+  (fn (_ st)
+    (def w (obj-ref st 1))
+    (def every (%opt (lit idle-check) (obj-ref st 2)))
+    (%s-say st "+ idling")
+    (let go ()
+      (if (Wire ready? w (if (null? every) -1 every))
+        (let ((line (Wire read-line w)))
+          (match
+            ((null? line) (do (obj-set! st 3 (lit done)) (lit closed)))
+            ((Str8 ci=? line "DONE") "IDLE terminated")
+            (#t (%s-bad "IDLE ends with DONE"))))
+        (do (when (eq? (obj-ref st 3) (lit selected)) (%s-sync! st)) (go))))))
 
 ; Run one command; answers the tagged OK's text.
 (def %s-command
@@ -1304,12 +1569,16 @@
       ((str=? cmd "EXAMINE") (do (%s-in st in) (%s-select st (first args) #t)))
       ((str=? cmd "CLOSE") (do (%s-in st sel) (unless (obj-ref st 7) (%s-expunge st () #t)) (%s-unselect! st) "CLOSE completed"))
       ((str=? cmd "UNSELECT") (do (%s-in st sel) (%s-unselect! st) "UNSELECT completed"))
-      ((str=? cmd "LIST") (do (%s-in st in) (%s-list st args #f) "LIST completed"))
-      ((str=? cmd "LSUB") (do (%s-in st in) (%s-list st args #t) "LSUB completed"))
+      ((str=? cmd "LIST") (do (%s-in st in) (%s-list st args) "LIST completed"))
+      ((str=? cmd "LSUB") (do (%s-in st in) (%s-lsub st args) "LSUB completed"))
       ((str=? cmd "SUBSCRIBE") (do (%s-in st in) "SUBSCRIBE completed"))
       ((str=? cmd "UNSUBSCRIBE") (do (%s-in st in) "UNSUBSCRIBE completed"))
       ((str=? cmd "NAMESPACE") (do (%s-in st in) (%s-untagged st "NAMESPACE ((\"\" \"/\")) NIL NIL") "NAMESPACE completed"))
       ((str=? cmd "CREATE") (do (%s-in st in) (%s-create st args)))
+      ((str=? cmd "DELETE") (do (%s-in st in) (%s-delete st args)))
+      ((str=? cmd "RENAME") (do (%s-in st in) (%s-rename st args)))
+      ((str=? cmd "ENABLE") (do (%s-in st in) (%s-enable st args)))
+      ((str=? cmd "IDLE") (do (%s-in st in) (%s-idle st)))
       ((str=? cmd "STATUS") (do (%s-in st in) (%s-status st args) "STATUS completed"))
       ((str=? cmd "APPEND") (do (%s-in st in) (%s-append st args)))
       ((str=? cmd "EXPUNGE") (do (%s-in st sel) (%s-expunge st () #f) "EXPUNGE completed"))
@@ -1336,6 +1605,7 @@
 (def %s-serve-one
   (fn (_ st v)
     (def tag (first v))
+    (when (str? tag) (obj-set! st 15 tag))
     (if (if (str? tag) (pair? (rest v)) #f)
       (let ((r (guard (e (match
                            ((eq? (Err label e) (lit imap-no)) (pair (lit no) (Err text e)))
@@ -1344,6 +1614,7 @@
                            (#t (pair (lit no) (Str8 append "[SERVERBUG] " (Err text e))))))
                  (pair (lit ok) (%s-command st (if (str? (%nth v 1)) (Str8 upcase (%nth v 1)) "") (rest (rest v)))))))
         (match
+          ((eq? (rest r) (lit closed)) ())
           ((eq? (rest r) (lit starttls))
             (do (%s-say st (Str8 append tag " OK Begin TLS negotiation now"))
                 (Wire tls-accept (obj-ref st 1) (%opt (lit pem) (obj-ref st 2)))))
@@ -1436,7 +1707,7 @@
           lists))
       (def inbox (List filter (fn (_ u) (Str8 ci=? (%nth u 3) "INBOX")) usable))
       (def others (List sort (fn (_ a b) (Str8 <? (%nth a 3) (%nth b 3))) (List filter (fn (_ u) (not (Str8 ci=? (%nth u 3) "INBOX"))) usable)))
-      (List map (fn (_ u) (%folder-of (%nth u 3) (%nth u 2))) (List append (if (null? inbox) () (list (first inbox))) others)))
+      (List map (fn (_ u) (%folder-of (%nth u 3) (%nth u 2) (obj-ref c 4))) (List append (if (null? inbox) () (list (first inbox))) others)))
 
     (method select (self (param c VECTOR "A logged-in connection") (param folder LIST "A folder"))
       (doc "SELECT the folder, as the other calls do on their own when it is not selected. Answers what the server said of it: (exists . N) (recent . N), 0 under IMAP4rev2, (uidvalidity . DIGITS) (uidnext . DIGITS) (read-only . BOOL)."
@@ -1553,10 +1824,10 @@
       ())
 
     (method serve (self (param w VECTOR "A wire to a client")
-                        (param opts ALIST "(auth . FN); (store . FN); (pem . TEXT); (size . N); ('auth-in-clear)"))
-      (doc "One IMAP4rev1 server session on the wire, over Maildir stores: the greeting, then commands to LOGOUT or the wire's end. (auth . (fn (_ user password))) says whether a login is good; without it no login is taken. (store . (fn (_ user))) answers the user's Maildir root. LOGIN and AUTHENTICATE PLAIN are offered under TLS only unless ('auth-in-clear), LOGINDISABLED otherwise. (pem . TEXT), a key and its certificates, turns on STARTTLS. (size . N) limits a literal (10 MB). Each folder keeps its UIDs in a file x-lib-mail-uids. Answers the wire, not closed."
+                        (param opts ALIST "(auth . FN); (store . FN); (pem . TEXT); (size . N); (idle-check . MS); (special-use . ALIST); ('auth-in-clear)"))
+      (doc "One IMAP server session on the wire, over Maildir stores, IMAP4rev1 until the client sends ENABLE IMAP4rev2 (RFC 9051): the greeting, then commands to LOGOUT or the wire's end. (auth . (fn (_ user password))) says whether a login is good; without it no login is taken. (store . (fn (_ user))) answers the user's Maildir root. LOGIN and AUTHENTICATE PLAIN are offered under TLS only unless ('auth-in-clear), LOGINDISABLED otherwise. (pem . TEXT), a key and its certificates, turns on STARTTLS. (size . N) limits a literal (10 MB). (idle-check . MS) looks at the selected folder every MS while IDLE; without it, changes are told at the next command. (special-use . ((FOLDER . ATTRIBUTE) ...)) gives folders their RFC 6154 attributes, as (((\"Sent\") . \"\\\\Sent\")). Each folder keeps its UIDs in a file x-lib-mail-uids. Answers the wire, not closed."
         (returns VECTOR "The wire")
-        (example "(Wire output (Imap serve (Wire script \"a1 CAPABILITY\\r\\na2 LOGOUT\\r\\n\") ()))" "\"* OK [CAPABILITY IMAP4rev1 LITERAL+ SASL-IR UIDPLUS MOVE UNSELECT NAMESPACE LOGINDISABLED] x-lib-mail IMAP ready\\r\\n* CAPABILITY IMAP4rev1 LITERAL+ SASL-IR UIDPLUS MOVE UNSELECT NAMESPACE LOGINDISABLED\\r\\na1 OK CAPABILITY completed\\r\\n* BYE Logging out\\r\\na2 OK LOGOUT completed\\r\\n\""))
+        (example "(Wire output (Imap serve (Wire script \"a1 CAPABILITY\\r\\na2 LOGOUT\\r\\n\") ()))" "\"* OK [CAPABILITY IMAP4rev1 IMAP4rev2 LITERAL+ SASL-IR ENABLE IDLE UIDPLUS MOVE UNSELECT NAMESPACE CHILDREN ESEARCH SEARCHRES LIST-EXTENDED LIST-STATUS SPECIAL-USE BINARY STATUS=SIZE LOGINDISABLED] x-lib-mail IMAP ready\\r\\n* CAPABILITY IMAP4rev1 IMAP4rev2 LITERAL+ SASL-IR ENABLE IDLE UIDPLUS MOVE UNSELECT NAMESPACE CHILDREN ESEARCH SEARCHRES LIST-EXTENDED LIST-STATUS SPECIAL-USE BINARY STATUS=SIZE LOGINDISABLED\\r\\na1 OK CAPABILITY completed\\r\\n* BYE Logging out\\r\\na2 OK LOGOUT completed\\r\\n\""))
       (def st (%s-state w opts))
       (def limit (%s-max-size st))
       (def ahead
