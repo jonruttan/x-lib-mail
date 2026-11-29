@@ -28,11 +28,14 @@ from the clock.
 ; the engines built once, before any child is forked
 (Tls13 ready!)
 (def %iw-pem (File read-all (Str8 append %iw-dir "/rsa.pem")))
+; the store of the session running, for a client that changes it
+(def %iw-last (Vector make 1 ()))
 ; one session: the server in a child with OPTS over a fresh store, CLIENT here
 ; with the port; answers what CLIENT answered, or the error's label and text
 (def %iw-one
   (fn (_ opts client)
     (def root (%spec-root))
+    (obj-set! %iw-last 1 root)
     (Maildir create! root (list "INBOX"))
     (File write-all (Str8 append root "/cur/1.a.h:2,S") "From: ann@example.org\nSubject: one\n\nfirst\n")
     (File write-all (Str8 append root "/new/2.b.h") "From: bo@example.org\nSubject: two\n\nsecond\n")
@@ -91,7 +94,25 @@ from the clock.
     r))
 ```
 ---
-    ((("1" #f ('seen) "one") ("2" #t () "two")) "first\r\n" (("INBOX") ("Sent")) (("2" #t ('flagged 'seen) "two")) (("1" #f ('seen) "three") ("2" #f ('seen) "one")) 1)
+    ((("1" #f ('seen) "one") ("2" #f () "two")) "first\r\n" (("INBOX") ("Sent")) (("2" #f ('flagged 'seen) "two")) (("1" #f ('seen) "three") ("2" #f ('seen) "one")) 1)
+
+### a folder named outside ASCII goes as UTF-8 under IMAP4rev2
+
+```x
+(%iw-one (list (list 'auth-in-clear))
+  (fn (_ port)
+    (def c (Imap connect "127.0.0.1" port))
+    (Imap login c "ann" "pw")
+    (Imap create! c (list "Café"))
+    (Imap append c (list "Café") "Subject: au lait\n\nhot\n")
+    (def r (list (Imap rev2? c) (Imap folders c)
+                 (List map %iw-entry (Imap messages c (list "Café")))
+                 (Maildir folders (obj-ref %iw-last 1))))
+    (Imap logout c)
+    r))
+```
+---
+    (#t (("INBOX") ("Café")) (("1" #f () "au lait")) (("INBOX") ("Café")))
 
 ### LOGINDISABLED in the clear without 'auth-in-clear
 
@@ -104,7 +125,7 @@ from the clock.
     r))
 ```
 ---
-    ("IMAP4REV1" "LITERAL+" "SASL-IR" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE" "LOGINDISABLED")
+    ("IMAP4REV1" "IMAP4REV2" "LITERAL+" "SASL-IR" "ENABLE" "IDLE" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE" "CHILDREN" "ESEARCH" "SEARCHRES" "LIST-EXTENDED" "LIST-STATUS" "SPECIAL-USE" "BINARY" "STATUS=SIZE" "LOGINDISABLED")
 
 ## STARTTLS
 
@@ -122,7 +143,40 @@ from the clock.
     r))
 ```
 ---
-    (("IMAP4REV1" "LITERAL+" "SASL-IR" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE" "STARTTLS" "LOGINDISABLED") ("IMAP4REV1" "LITERAL+" "SASL-IR" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE" "AUTH=PLAIN") #t (("1" #f ('seen) "one") ("2" #t () "two")))
+    (("IMAP4REV1" "IMAP4REV2" "LITERAL+" "SASL-IR" "ENABLE" "IDLE" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE" "CHILDREN" "ESEARCH" "SEARCHRES" "LIST-EXTENDED" "LIST-STATUS" "SPECIAL-USE" "BINARY" "STATUS=SIZE" "STARTTLS" "LOGINDISABLED") ("IMAP4REV1" "IMAP4REV2" "LITERAL+" "SASL-IR" "ENABLE" "IDLE" "UIDPLUS" "MOVE" "UNSELECT" "NAMESPACE" "CHILDREN" "ESEARCH" "SEARCHRES" "LIST-EXTENDED" "LIST-STATUS" "SPECIAL-USE" "BINARY" "STATUS=SIZE" "AUTH=PLAIN") #t (("1" #f ('seen) "one") ("2" #f () "two")))
+
+## IDLE
+
+### IDLE tells of a message delivered while it waits, at the check interval
+
+```x
+(%iw-one (list (list 'auth-in-clear) (pair 'idle-check 100))
+  (fn (_ port)
+    (def w (Wire socket (Socket tcp-connect (Socket resolve "127.0.0.1") port)))
+    ; the lines to the one tagged tag
+    (def upto
+      (fn (_ tag)
+        (let go ((acc ()))
+          (let ((l (Wire read-line w)))
+            (if (if (null? l) #t (Str8 starts? (Str8 append tag " ") l)) (List reverse (pair l acc)) (go (pair l acc)))))))
+    (Wire read-line w)
+    (Wire write-line w "a LOGIN ann pw")
+    (upto "a")
+    (Wire write-line w "b SELECT INBOX")
+    (upto "b")
+    (Wire write-line w "c IDLE")
+    (def plus (Wire read-line w))
+    (File write-all (Str8 append (obj-ref %iw-last 1) "/new/3.c.h") "Subject: three\n\nthird\n")
+    (def told (Wire read-line w))
+    (Wire write-line w "DONE")
+    (def done (upto "c"))
+    (Wire write-line w "d LOGOUT")
+    (upto "d")
+    (Wire close w)
+    (list plus told done)))
+```
+---
+    ("+ idling" "* 3 EXISTS" ("c OK IDLE terminated"))
 
 ## the end
 

@@ -9,8 +9,9 @@
 ;
 ; A wire is a vector: 1 read, (fn (_ n)) a run (STRING . COUNT) or nil at the
 ; end; 2 write, (fn (_ s)); 3 close; 4 the bytes read ahead, a region; 5 the
-; socket, or nil for a script; 6 #t once under TLS; 7 a script's writes,
-; newest first.
+; socket, or nil for a script; 6 #t once under TLS; 7 a script's writes as
+; regions, newest first; 8 (fn (_)), #t when the read side holds bytes a poll
+; of the socket cannot see: TLS records already read.
 (module mail/wire)
 
 (import x/core/doors int+ int- int< int= obj-ref obj-set! str-byte-len str-byte-sub)
@@ -25,7 +26,7 @@
 
 (def %make
   (fn (_ read write close fd)
-    (def w (Vector make 7 0))
+    (def w (Vector make 8 0))
     (obj-set! w 1 read)
     (obj-set! w 2 write)
     (obj-set! w 3 close)
@@ -33,11 +34,19 @@
     (obj-set! w 5 fd)
     (obj-set! w 6 #f)
     (obj-set! w 7 ())
+    (obj-set! w 8 (fn (_) #f))
     w))
 
 (def %max-line 65536)
 
 (def %text (fn (_ r) (str-byte-sub (first r) (first (rest r)) (Bytes length r))))
+
+; Bytes to write, a region or a STRING, as a region whose buffer starts at
+; its first byte: what send-run takes, since it counts from the buffer's start.
+(def %at-0
+  (fn (_ s)
+    (def r (Bytes of s))
+    (if (int= (first (rest r)) 0) r (Bytes copy r))))
 
 ; More bytes read onto what is read ahead; #f at the wire's end.
 (def %fill!
@@ -59,6 +68,7 @@
     (obj-set! w 3 (fn (_) (do (Tls13 close s) (Socket close fd))))
     (obj-set! w 4 %empty)
     (obj-set! w 6 #t)
+    (obj-set! w 8 (fn (_) (Tls13 pending? s)))
     w))
 
 (def %opt (fn (_ key opts) (let ((p (Assoc find key opts))) (if (null? p) () (rest p)))))
@@ -68,13 +78,15 @@
 (def-class Wire ()
   (doc "A connection read and written a line at a time: a socket, TLS on a socket, or a script that runs either side of a protocol with no network."
     (example "(Wire read-line (Wire script \"one\\r\\ntwo\\n\"))" "\"one\"")
-    (see socket script read-line write-line tls-connect tls-accept))
+    (see socket script output output-bytes read-line ready? write-line tls-connect tls-accept))
   (static
     (method socket (self (param fd INTEGER "A connected socket"))
       (doc "A wire over a connected socket; close closes the socket."
         (returns VECTOR "A wire")
         (sample "(Wire socket (Socket tcp-connect \"127.0.0.1\" 25))" "a wire"))
-      (%make (fn (_ n) (Socket recv-run fd n)) (fn (_ s) (Socket send fd s)) (fn (_) (Socket close fd)) fd))
+      (%make (fn (_ n) (Socket recv-run fd n))
+             (fn (_ s) (let ((r (%at-0 s))) (Socket send-run fd (first r) (Bytes length r))))
+             (fn (_) (Socket close fd)) fd))
 
     (method script (self (param text STRING "What the other side sends, all of it"))
       (doc "A wire that reads text and then its end, and keeps what is written to it for output."
@@ -85,14 +97,22 @@
       (obj-set! left 1 text)
       (obj-set! w 1 (fn (_ n) (if (null? (obj-ref left 1)) ()
                                 (let ((t (obj-ref left 1))) (do (obj-set! left 1 ()) (pair t (str-byte-len t)))))))
-      (obj-set! w 2 (fn (_ s) (obj-set! w 7 (pair s (obj-ref w 7)))))
+      (obj-set! w 2 (fn (_ s) (obj-set! w 7 (pair (Bytes copy s) (obj-ref w 7)))))
       w)
 
     (method output (self (param w VECTOR "A script wire"))
-      (doc "Everything written to a script wire so far, in order."
+      (doc "Everything written to a script wire so far, in order, as text: up to the first NUL, which output-bytes keeps."
         (returns STRING "The text written")
         (example "((fn (_ w) (Wire write-line w \"hi\") (Wire output w)) (Wire script \"\"))" "\"hi\\r\\n\""))
-      (Str8 join "" (List reverse (obj-ref w 7))))
+      (%text (self output-bytes w)))
+
+    (method output-bytes (self (param w VECTOR "A script wire"))
+      (doc "Everything written to a script wire so far, in order, NULs and all."
+        (returns LIST "A region (BUF 0 LEN)")
+        (example "((fn (_ w) (Wire write w (Bytes of-hex \"610062\")) (Bytes hex (Wire output-bytes w))) (Wire script \"\"))" "\"610062\""))
+      (def out (Bytes writer))
+      (List for-each (fn (_ r) (Bytes put out r)) (List reverse (obj-ref w 7)))
+      (Bytes written out))
 
     (method read-line (self (param w VECTOR "A wire"))
       (doc "The next line without its line end, or nil at the wire's end. A line ends at LF, a CR before it dropped; the text after the last LF is a line of its own. A line past 64 KB raises a label 'io."
@@ -126,17 +146,29 @@
           (#t (%io "the connection closed in a literal" n))))
       (%text (Bytes written out)))
 
-    (method write (self (param w VECTOR "A wire") (param s STRING "The bytes"))
-      (doc "Send s as it is."
+    (method ready? (self (param w VECTOR "A wire") (param ms INTEGER "How long to wait, in milliseconds"))
+      (doc "#t when a read would not wait: bytes read ahead, a TLS record held, the socket readable or closed within ms, or a script, which never waits. #f when ms passes first."
+        (returns BOOL "#t when there is something to read, or the end")
+        (example "(Wire ready? (Wire script \"\") 0)" "#t"))
+      (def fd (obj-ref w 5))
+      (match
+        ((int< 0 (Bytes length (obj-ref w 4))) #t)
+        (((obj-ref w 8)) #t)
+        ((null? fd) #t)
+        (#t (do (import x/sys/posix)
+                (not (null? (Sys poll (list (pair fd (list (lit in)))) ms)))))))
+
+    (method write (self (param w VECTOR "A wire") (param s ANY "The bytes: a region (BUF START LEN), or a STRING up to its first NUL"))
+      (doc "Send the bytes as they are."
         (returns ANY "What the wire answers")
         (example "((fn (_ w) (Wire write w \"x\") (Wire output w)) (Wire script \"\"))" "\"x\""))
       ((obj-ref w 2) s))
 
-    (method write-line (self (param w VECTOR "A wire") (param s STRING "A line, without its line end"))
-      (doc "Send s and CRLF."
+    (method write-line (self (param w VECTOR "A wire") (param s ANY "A line, without its line end: a region (BUF START LEN), or a STRING up to its first NUL"))
+      (doc "Send the line and CRLF."
         (returns ANY "What the wire answers")
         (example "((fn (_ w) (Wire write-line w \"x\") (Wire output w)) (Wire script \"\"))" "\"x\\r\\n\""))
-      ((obj-ref w 2) (Str8 append s "\r\n")))
+      ((obj-ref w 2) (if (str? s) (Str8 append s "\r\n") (Bytes join s "\r\n"))))
 
     (method close (self (param w VECTOR "A wire"))
       (doc "Close the wire: close_notify first under TLS, then the socket."
