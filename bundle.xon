@@ -5,4 +5,4 @@
 ; Helium: each module imports what it uses.
 (dialect he)
 
-(requires-release "v0.68.0")
+(requires-release "v0.69.0")
