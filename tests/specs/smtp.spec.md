@@ -180,6 +180,24 @@ and a record of what was written back. No network.
 ---
     ("Smtp: the server took no recipient" ("MAIL FROM:<a@x>" "RCPT TO:<b@y>" "RSET" ""))
 
+### a refusal's data: the reply at MAIL, DATA and the message, the refused recipients, nil at a closed connection
+
+```x
+(import mail/smtp)
+(def try
+  (fn (_ script)
+    (guard (e (e data))
+      (Smtp send (Smtp client (Wire script script)) "a@x" (list "b@y") "x"))))
+(list (try "220 mx\r\n421 4.3.2 closing\r\n")
+      (try "220 mx\r\n550-5.7.1 not you\r\n550 5.7.1 ever\r\n")
+      (try "220 mx\r\n250 ok\r\n452 4.2.2 full\r\n250 reset\r\n")
+      (try "220 mx\r\n250 ok\r\n250 ok\r\n503 5.5.1 no\r\n")
+      (try "220 mx\r\n250 ok\r\n250 ok\r\n354 go\r\n451 4.3.0 later\r\n")
+      (try "220 mx\r\n250 ok\r\n"))
+```
+---
+    ((421 "4.3.2 closing") (550 "5.7.1 not you" "5.7.1 ever") (("b@y" 452 "4.2.2 full")) (503 "5.5.1 no") (451 "4.3.0 later") ())
+
 ### a multi-line reply is one reply
 
 ```x
