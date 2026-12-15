@@ -437,8 +437,9 @@
                        (param from STRING "The sender's address, \"\" for none")
                        (param recipients LIST "Recipient addresses")
                        (param message ANY "A mail/message message, or its text"))
-      (doc "Send one message: MAIL, RCPT for each recipient, then DATA with the text, its lines ended with CRLF and a dot put before any line that starts with one. Answers the recipients the server refused, each (ADDRESS . REPLY); where it took none, the transaction is reset and a label 'io raised."
+      (doc "Send one message: MAIL, RCPT for each recipient, then DATA with the text, its lines ended with CRLF and a dot put before any line that starts with one. Answers the recipients the server refused, each (ADDRESS . REPLY); where it took none, the transaction is reset and a label 'io raised. A refusal of MAIL, of DATA or of the message raises 'io too. The error's data is the reply refused with, (CODE LINE ...), so a caller can tell a 4yz from a 5yz; where no recipient was taken it is the list of (ADDRESS . REPLY), and where the connection closed it is nil."
         (returns LIST "(ADDRESS . REPLY) pairs, empty when every recipient was taken")
+        (example "(guard (e (e data)) (Smtp send (Smtp client (Wire script \"220 mx\\r\\n451 later\\r\\n\")) \"a@x\" (list \"b@y\") \"x\"))" "(451 \"later\")")
         (example "(Smtp send (Smtp client (Wire script \"220 mx\\r\\n250 ok\\r\\n250 ok\\r\\n550 no\\r\\n354 go\\r\\n250 ok\\r\\n\")) \"a@x\" (list \"b@y\" \"c@z\") \"Subject: hi\\n\\n.dot\\n\")" "((\"c@z\" 550 \"no\"))"))
       (%expect (%ask s (Str8 append "MAIL FROM:<" from ">")) 200 "MAIL")
       (def refused
