@@ -58,6 +58,18 @@ and a record of what was written back. No network.
 ---
     ("220" "250" "250" "550" "250" "354" "451" "221" "")
 
+### the mail function decides on the sender, with the login; a refusal answers 550
+
+```x
+(import mail/smtp)
+(def seen (Vector make 1 ()))
+(def w (Wire script "HELO c\r\nMAIL FROM:<bob@x>\r\nRCPT TO:<b@y>\r\nMAIL FROM:<ann@x>\r\nRCPT TO:<b@y>\r\nQUIT\r\n"))
+(Smtp serve w (list (pair 'mail (fn (_ f u) (do (obj-set! seen 1 (pair (pair f u) (obj-ref seen 1))) (Str8 starts? "ann" f))))))
+(list (obj-ref seen 1) (Str8 split "\r\n" (Wire output w)))
+```
+---
+    ((("ann@x") ("bob@x")) ("220 localhost ESMTP" "250 localhost" "550 5.7.1 Sender not accepted" "503 5.5.1 Need MAIL first" "250 2.1.0 OK" "250 2.1.5 OK" "221 2.0.0 Bye" ""))
+
 ### SIZE: a declared size over the limit is refused, and so is a message that runs over
 
 ```x
@@ -82,21 +94,22 @@ and a record of what was written back. No network.
 ---
     (("220 localhost ESMTP" "250-localhost hello c" "250-PIPELINING" "250-SIZE 10485760" "250 8BITMIME" "503 5.5.1 AUTH not offered" "221 2.0.0 Bye" "") ("220 localhost ESMTP" "250-localhost hello c" "250-PIPELINING" "250-SIZE 10485760" "250-8BITMIME" "250 AUTH PLAIN LOGIN" "235 2.7.0 Authentication successful" "221 2.0.0 Bye" ""))
 
-### AUTH PLAIN and LOGIN, right and wrong; the user reaches rcpt and deliver
+### AUTH PLAIN and LOGIN, right and wrong; the user reaches mail and deliver
 
 ```x
 (import mail/smtp)
-(def seen (Vector make 1 0))
+(def seen (Vector make 2 0))
 (def opts (list (list 'auth-in-clear) (list 'require-auth)
                 (pair 'auth (fn (_ u p) (if (Str8 =? u "ann") (Str8 =? p "pw") #f)))
+                (pair 'mail (fn (_ f u) (do (obj-set! seen 2 u) #t)))
                 (pair 'deliver (fn (_ f t x info) (obj-set! seen 1 (rest (Assoc find 'user info)))))))
 ; AGFubgB3cm9uZw== is NUL ann NUL wrong; YW5u is ann, cHc= is pw
 (def w (Wire script "EHLO c\r\nMAIL FROM:<a@x>\r\nAUTH PLAIN AGFubgB3cm9uZw==\r\nAUTH LOGIN\r\nYW5u\r\ncHc=\r\nAUTH PLAIN\r\nMAIL FROM:<a@x>\r\nRCPT TO:<b@y>\r\nDATA\r\nx\r\n.\r\nQUIT\r\n"))
 (Smtp serve w opts)
-(list (obj-ref seen 1) (List map (fn (_ l) (if (int< 2 (Str8 length l)) (Str8 sub 0 3 l) l)) (List drop 6 (Str8 split "\r\n" (Wire output w)))))
+(list (obj-ref seen 1) (obj-ref seen 2) (List map (fn (_ l) (if (int< 2 (Str8 length l)) (Str8 sub 0 3 l) l)) (List drop 6 (Str8 split "\r\n" (Wire output w)))))
 ```
 ---
-    ("ann" ("530" "535" "334" "334" "235" "503" "250" "250" "354" "250" "221" ""))
+    ("ann" "ann" ("530" "535" "334" "334" "235" "503" "250" "250" "354" "250" "221" ""))
 
 ### STARTTLS on a script is refused when no key is given
 
