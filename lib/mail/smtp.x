@@ -260,6 +260,7 @@
   (fn (_ st arg)
     (def p (%path "FROM:" arg))
     (def size (if (null? p) () (%param-value (rest p) "SIZE")))
+    (def take (%opt (lit mail) (obj-ref st 2)))
     (match
       ((null? (obj-ref st 3)) (%say st 503 "5.5.1 Say hello first"))
       ((not (null? (obj-ref st 4))) (%say st 503 "5.5.1 Sender already given"))
@@ -267,6 +268,8 @@
       ((null? p) (%say st 501 "5.5.4 Syntax: MAIL FROM:<address>"))
       ((if (null? size) #f (let ((n (guard (_ ()) (%str->number size)))) (if (null? n) #f (int< (%max-size (obj-ref st 2)) n))))
         (%say st 552 "5.3.4 Message size exceeds the limit"))
+      ((if (null? take) #f (not (take (first p) (obj-ref st 6))))
+        (%say st 550 "5.7.1 Sender not accepted"))
       (#t (do (obj-set! st 4 (first p)) (%say st 250 "2.1.0 OK"))))))
 
 (def %rcpt
@@ -463,8 +466,8 @@
 
     ; --- the server
     (method serve (self (param w VECTOR "A wire to a client")
-                        (param opts ALIST "(name . HOST); (deliver . FN); (rcpt . FN); (auth . FN); (pem . TEXT); (size . N); ('auth-in-clear); ('require-auth)"))
-      (doc "One server session on the wire: the greeting, then commands to QUIT or the wire's end. (name . HOST) names this server (localhost). (deliver . (fn (_ from recipients text info))) takes each message, its text with CRLF line ends and dots taken off, INFO an alist of hello, tls and user; a raise from it answers 451. (rcpt . (fn (_ address user))) says whether to take a recipient (all, without it). (auth . (fn (_ user password))) turns on AUTH PLAIN and LOGIN, offered under TLS only unless ('auth-in-clear). (pem . TEXT), a key and its certificates, turns on STARTTLS. (size . N) limits a message (10 MB). ('require-auth) refuses MAIL before AUTH. Answers the wire, not closed."
+                        (param opts ALIST "(name . HOST); (deliver . FN); (mail . FN); (rcpt . FN); (auth . FN); (pem . TEXT); (size . N); ('auth-in-clear); ('require-auth)"))
+      (doc "One server session on the wire: the greeting, then commands to QUIT or the wire's end. (name . HOST) names this server (localhost). (deliver . (fn (_ from recipients text info))) takes each message, its text with CRLF line ends and dots taken off, INFO an alist of hello, tls and user; a raise from it answers 451. (mail . (fn (_ from user))) says whether to take a sender, USER the login or nil, and a refusal answers 550 (all, without it). (rcpt . (fn (_ address user))) says whether to take a recipient (all, without it). (auth . (fn (_ user password))) turns on AUTH PLAIN and LOGIN, offered under TLS only unless ('auth-in-clear). (pem . TEXT), a key and its certificates, turns on STARTTLS. (size . N) limits a message (10 MB). ('require-auth) refuses MAIL before AUTH. Answers the wire, not closed."
         (returns VECTOR "The wire")
         (example "(Wire output (Smtp serve (Wire script \"HELO me\\r\\nQUIT\\r\\n\") (list (pair 'name \"mx\"))))" "\"220 mx ESMTP\\r\\n250 mx\\r\\n221 2.0.0 Bye\\r\\n\""))
       (def st (%state w opts))
