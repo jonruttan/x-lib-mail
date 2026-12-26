@@ -1,7 +1,8 @@
 # x-lib-mail
 
 Mail for [x-lang](https://github.com/jonruttan/x-lang), written in x: Internet
-messages, MIME, Maildir stores, and SMTP, IMAP and POP3 clients and servers.
+messages, MIME, Maildir stores, SMTP, IMAP and POP3 clients and servers, and
+DKIM signatures.
 
 x-lib-mail holds the bundle `mail`. It is a library: it has modules and no
 entry, so there is nothing to start with `x -l`. A program imports what it
@@ -22,6 +23,7 @@ uses.
 | `mail/smtp` | `Smtp` | SMTP (RFC 5321) client and server, with STARTTLS (RFC 3207) and AUTH PLAIN and LOGIN (RFC 4954) |
 | `mail/imap` | `Imap` | an IMAP client (RFC 9051 IMAP4rev2, RFC 3501 IMAP4rev1) with the calls of `mail/maildir`, and an IMAP4rev1 and IMAP4rev2 server over Maildir stores |
 | `mail/pop3` | `Pop3` | a POP3 client and server (RFC 1939), with CAPA (RFC 2449), STLS (RFC 2595) and AUTH PLAIN (RFC 5034), the server over a Maildir INBOX |
+| `mail/dkim` | `Dkim` | DKIM signatures (RFC 6376), relaxed/relaxed, rsa-sha256 and ed25519-sha256 (RFC 8463): sign, verify, and the key record to publish |
 | `mail/wire` | `Wire` | the connection SMTP, IMAP and POP3 talk over: a socket, TLS on a socket, or a script for tests |
 | `mail/utf7` | `Utf7` | IMAP's modified UTF-7 (RFC 3501 5.1.3), the form of a mailbox name |
 
@@ -129,6 +131,25 @@ and AUTH PLAIN under TLS only unless `('auth-in-clear)`.
 (Pop3 login s "ann" "secret")
 (def text (Pop3 retr s (first (first (Pop3 list s)))))
 (Pop3 quit s)
+```
+
+A DKIM signature (RFC 6376) is a field put before the others: a hash of the
+body and a signature over the fields it names, relaxed/relaxed. The key is one
+`X509 private-key` reads from PEM, RSA (rsa-sha256) or Ed25519
+(ed25519-sha256, RFC 8463). `record` writes the TXT record to publish at
+SELECTOR._domainkey.DOMAIN, and `verify` checks a message against one; it
+does not look the record up.
+
+```x
+(import mail/dkim)
+(import x/net/x509)
+(def key (X509 private-key (File read-all "/etc/mail/dkim.pem")))
+(def signed (Str8 append (Dkim sign text (list (pair (lit domain) "example.org")
+                                              (pair (lit selector) "mail")
+                                              (pair (lit key) key)))
+                         text))
+(Dkim record key)
+(Dkim verify signed (Dkim record key))
 ```
 
 ## Using it
