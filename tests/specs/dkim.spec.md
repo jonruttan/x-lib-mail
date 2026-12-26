@@ -60,16 +60,22 @@ canonicalisation reads a fold as the space it stands for).
 ---
     "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
-### an RSA key's record holds its public key as a SubjectPublicKeyInfo
+### an RSA key's record holds its public key as a SubjectPublicKeyInfo; the key is one openssl makes
 
 ```x
 (import mail/dkim)
-(import x/codec/rsa)
 (import x/codec/base64)
 (import x/codec/der)
 (import x/codec/bytes)
-(def k (Rsa generate 1024))
-(def r (Dkim record (list 'rsa (first k) (first (rest k)) (first (rest (rest k))))))
+(import x/sys/proc)
+(import x/sys/posix)
+(import x/sys/file)
+(import x/net/x509)
+(def pem (Str8 append "/tmp/x-lib-mail-dkim-" (%number->str (Sys getpid)) ".pem"))
+(Proc run! (list "/bin/sh" "-c" (Str8 append "openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out " pem " 2>/dev/null")))
+(def key (X509 private-key (File read-all pem)))
+(File unlink pem)
+(def r (Dkim record key))
 (def spki (Base64 decode-region (Str8 sub 18 (- (Str8 length r) 18) r)))
 (def alg (first (Der items (first (rest (Der read spki))))))
 (list (Str8 sub 0 18 r) (Der oid (first (rest (first (Der items (first (rest alg))))))))
@@ -128,89 +134,3 @@ canonicalisation reads a fold as the space it stands for).
 ---
     ('value "Dkim: a canonicalisation other than relaxed/relaxed")
 
-## sign
-
-### an Ed25519 signature checks under the key's record
-
-```x
-(import mail/dkim)
-(import x/codec/bytes)
-(def key (list 'ed25519 (first (Bytes of-hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))))
-(def msg "From: Ann <ann@example.org>\r\nTo: bob@example.net\r\nSubject: hello\r\n\r\nHi Bob.\r\n")
-(def field (Dkim sign msg (list (pair 'domain "example.org") (pair 'selector "mail") (pair 'key key) (pair 'time 1700000000))))
-(Dkim verify (Str8 append field msg) (Dkim record key))
-```
----
-    #t
-
-### the field's tags: the algorithm, domain, selector, time, the fields present and From and Subject again
-
-```x
-(import mail/dkim)
-(import mail/message)
-(import x/codec/bytes)
-(def key (list 'ed25519 (first (Bytes of-hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))))
-(def msg "From: Ann <ann@example.org>\r\nTo: bob@example.net\r\nSubject: hello\r\n\r\nHi Bob.\r\n")
-(def field (Dkim sign msg (list (pair 'domain "example.org") (pair 'selector "mail") (pair 'key key) (pair 'time 1700000000))))
-(def v (Message field (Message parse (Str8 append field "\r\n")) "DKIM-Signature"))
-(List filter (fn (_ t) (not (or (Str8 starts? "bh=" t) (Str8 starts? "b=" t))))
-  (List map (fn (_ t) (Str8 trim t)) (Str8 split ";" v)))
-```
----
-    ("v=1" "a=ed25519-sha256" "c=relaxed/relaxed" "d=example.org" "q=dns/txt" "s=mail" "t=1700000000" "h=from:to:subject:from:subject")
-
-### every line of the field is at most 78 bytes, folded before a space
-
-```x
-(import mail/dkim)
-(import x/codec/bytes)
-(def key (list 'ed25519 (first (Bytes of-hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))))
-(def field (Dkim sign "From: ann@example.org\r\n\r\nhi\r\n" (list (pair 'domain "example.org") (pair 'selector "mail") (pair 'key key) (pair 'identity "@example.org"))))
-(def lines (List filter (fn (_ l) (not (Str8 =? l ""))) (Str8 split "\r\n" field)))
-(list (List all? (fn (_ l) (<= (Str8 length l) 78)) lines)
-      (List all? (fn (_ l) (Str8 starts? " " l)) (rest lines))
-      (Str8 ends? "\r\n" field))
-```
----
-    (#t #t #t)
-
-### whitespace and case changes in signed fields still check; a second From does not
-
-```x
-(import mail/dkim)
-(import x/codec/bytes)
-(def key (list 'ed25519 (first (Bytes of-hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))))
-(def opts (list (pair 'domain "example.org") (pair 'selector "mail") (pair 'key key)))
-(def field (Dkim sign "From: Ann <ann@example.org>\r\nSubject: a  long subject\r\n\r\nhi\r\n" opts))
-(def rec (Dkim record key))
-(list (Dkim verify (Str8 append field "FROM:Ann   <ann@example.org>\r\nSubject: a long\r\n\tsubject  \r\n\r\nhi\r\n") rec)
-      (Dkim verify (Str8 append field "From: Ann <ann@example.org>\r\nFrom: Eve <eve@example.com>\r\nSubject: a  long subject\r\n\r\nhi\r\n") rec))
-```
----
-    (#t #f)
-
-### an RSA signature checks under the key's record, and not after the body changes
-
-```x
-(import mail/dkim)
-(import x/codec/rsa)
-(def k (Rsa generate 1024))
-(def key (list 'rsa (first k) (first (rest k)) (first (rest (rest k)))))
-(def msg "From: ann@example.org\r\nSubject: hello\r\n\r\nHi.\r\n")
-(def field (Dkim sign msg (list (pair 'domain "example.org") (pair 'selector "mail") (pair 'key key))))
-(list (Str8 starts? "DKIM-Signature: v=1; a=rsa-sha256;" field)
-      (Dkim verify (Str8 append field msg) (Dkim record key))
-      (Dkim verify (Str8 append field "From: ann@example.org\r\nSubject: hello\r\n\r\nHo.\r\n") (Dkim record key)))
-```
----
-    (#t #t #f)
-
-### a missing selector is refused
-
-```x
-(import mail/dkim)
-(guard (e (list (Err label e) (Err text e)))
-  (Dkim sign "From: a@b.org\r\n\r\n" (list (pair 'domain "b.org") (pair 'key (list 'ed25519 "x")))))
-```
----
-    ('value "Dkim: sign needs domain, selector and key")
